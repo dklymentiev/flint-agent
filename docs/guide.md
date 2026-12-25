@@ -544,6 +544,7 @@ Set in the environment or in `.env` in Flint's folder. Selected variables:
 | `FLINT_UPDATE_CHECK` | on | `0` turns the update notice off |
 | `FLINT_PLUGIN_INSTALL` | `ask` | `allow` lets the agent install plugins without asking |
 | `FLINT_CARE_LEVEL` | unset | `safe`, `normal` or `permissive`: the care level, given from outside so the first-run question is not asked. A parent sets it for its children. Anything else stops the start |
+| `FLINT_TURN_REASONING` | on | `0` stops sending a model's reasoning back to it between the steps of a turn |
 | `FLINT_SELF_VERIFY` | `off` | `on` adds a round that asks the model to check a change it made |
 | `AGENT_MAX_RESPONSE_TOKENS` | `16384` | Max tokens per model response |
 | `AGENT_MAX_ITERATIONS` | `500` | Max steps per turn |

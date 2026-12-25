@@ -63,6 +63,7 @@ Key subsystems:
 - **Security**: `src/security/` holds the orchestrator (`index.js`), policies, safety constants, path guard, command guard, network guard, content fence, content validator, persona guard, watchdog, audit, pairing, API auth and child policy.
 - **Memory**: HMAC-protected JSONL for `memory_*` entries, per-session facts and conversation digests, and a SQLite store (`~/.flint/memory/`) for four memory layers: reflections, patterns, skills and facts.
 - **Tasks**: SQLite-backed goals/tasks with subtasks, scheduling, daily focus, multi-goal support.
+- **Reasoning within a turn** (`src/agent/turn-reasoning.js`): a model's reasoning goes back to it between the steps of one turn, in the field it came in, and never enters the history. The compression and swap budgets count it; over the compression threshold only the last step's is kept. `FLINT_TURN_REASONING=0` turns it off.
 - **Spend modes** (`src/spend.js`): economy, normal and generous set together how many MCP tools are offered whole and when compression and swap start.
 
 ---

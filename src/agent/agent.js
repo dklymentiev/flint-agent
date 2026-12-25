@@ -4,6 +4,7 @@
 import { chatCompletion, fetchModelInfo } from "../api/client.js";
 import { getDefinitions } from "../tools/registry.js";
 import { classifyIntent, filterToolsByManifest, formatIntentHint } from "./intent.js";
+import { createTurnReasoning } from "./turn-reasoning.js";
 import { decideToolScope } from "./tool-guard.js";
 import { findTextToolCalls, looksLikeTextToolCall, toolCallTextNote } from "./toolcall-text.js";
 import { callWithStallWatchdog, firstTokenTimeoutMs, maxStallAttempts, stallNote, stallStopNote } from "./watchdog.js";
@@ -95,7 +96,8 @@ try {
   // Security module not available — use default delimiter
 }
 
-// Native reasoning models that need token stripping
+// Native reasoning models that need token stripping; their reasoning is not
+// sent back to them either
 const NATIVE_REASONING_PATTERNS = [
   /^google\/gemini-3/,
   /^google\/gemini-2\.5.*thinking/,
@@ -215,8 +217,6 @@ export function noChangeReckoning(turn) {
 }
 
 function stripThinkingTokens(reply) {
-  if (reply.reasoning) delete reply.reasoning;
-  if (reply.reasoning_content) delete reply.reasoning_content;
   if (typeof reply.content === "string") {
     reply.content = reply.content.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
   }
@@ -558,6 +558,7 @@ export async function runAgent(messages, callbacks = {}, { sessionId, signal, se
     model: config.model,
   });
   let shouldStripReasoning = isNativeReasoningModel(config.model);
+  const turnReasoning = createTurnReasoning();
   const stats = {
     promptTokens: 0,
     completionTokens: 0,
@@ -674,6 +675,8 @@ export async function runAgent(messages, callbacks = {}, { sessionId, signal, se
     fallback = { from, to, reason };
     try { fallbackPricing = await fetchModelInfo(to); } catch { fallbackPricing = null; }
     shouldStripReasoning = isNativeReasoningModel(to);
+    // Another model's thoughts are not this one's.
+    turnReasoning.clear();
     // The fallback gets its own full set of attempts.
     stallAttempts = 0;
     consecutiveApiErrors = 0;
@@ -884,7 +887,14 @@ export async function runAgent(messages, callbacks = {}, { sessionId, signal, se
     // Only without swap. With swap on, old results are swap's to move: a
     // one-line summary written here cannot be read back, and a result that
     // has become one line is no longer something swap can store.
-    const contextNow = stats.contextTokens || 0;
+    let contextNow = stats.contextTokens || 0;
+    // The reasoning of earlier steps is the first to go: a tool result that is
+    // cut is lost to the model, a thought already acted on is not missed.
+    if (Math.max(contextNow, contextTokensOf(messages) + turnReasoning.tokens()) >= compressThreshold()) {
+      const freed = turnReasoning.keepLast();
+      if (freed) agentLog.info("turn-reasoning-dropped", { tokens: freed });
+      contextNow = Math.max(0, contextNow - freed);
+    }
     if (!swap && prevIterationStart > 0 && contextNow >= eagerSummaryAfterTokens()) {
       for (let i = 0; i < prevIterationStart; i++) {
         const m = messages[i];
@@ -899,7 +909,7 @@ export async function runAgent(messages, callbacks = {}, { sessionId, signal, se
     // Deep compress for very long sessions (threshold-based)
     if (iterationStart > 0) {
       try {
-        await compressContext(messages, prevIterationStart, iterationStart, sessionId, { keepToolResults: !!swap, contextTokens: stats.contextTokens || 0 });
+        await compressContext(messages, prevIterationStart, iterationStart, sessionId, { keepToolResults: !!swap, contextTokens: contextNow, reasoningTokens: turnReasoning.tokens() });
       } catch {}
     }
 
@@ -940,7 +950,7 @@ export async function runAgent(messages, callbacks = {}, { sessionId, signal, se
     // Over the swap budget, the oldest tool results go to the session's disk
     // and leave a stub (agent/swap.js). In batches, down to the low-water
     // mark, so the cached prefix is rewritten rarely.
-    if (swap && swapActive(contextTokensOf(messages), swap.from)) {
+    if (swap && swapActive(contextTokensOf(messages) + turnReasoning.tokens(), swap.from)) {
       try {
         const swapped = applySwap(messages, swap.store, swap.settings);
         if (swapped) agentLog.info("swap-out", { count: swapped });
@@ -950,11 +960,12 @@ export async function runAgent(messages, callbacks = {}, { sessionId, signal, se
     }
 
     const nudge = steer.take();
-    const payload = nudge ? [...messages, nudge] : messages;
+    const outgoing = turnReasoning.attach(messages);
+    const payload = nudge ? [...outgoing, nudge] : outgoing;
 
     onApiCall?.(apiCallCount, payload, tools);
 
-    let reply, usage, generationId;
+    let reply, reasoning, usage, generationId;
     try {
       // Under a watchdog on the FIRST answer, not the whole call. A request the
       // provider accepts and never answers is a hung connection, and on
@@ -1020,7 +1031,7 @@ export async function runAgent(messages, callbacks = {}, { sessionId, signal, se
         // finally so the retry path below cannot leak one per attempt.
         stepSignal.dispose();
       }
-      ({ message: reply, usage, generationId } = res);
+      ({ message: reply, reasoning, usage, generationId } = res);
       stallAttempts = 0;
     } catch (err) {
       // Two different aborts, two different meanings.
@@ -1148,6 +1159,13 @@ export async function runAgent(messages, callbacks = {}, { sessionId, signal, se
         const stripped = stripImages(messages);
         agentLog.warn("image-refused", { stripped, apiCallCount });
         if (stripped > 0) continue;
+      }
+
+      // Some providers refuse a message field they do not know. The turn goes
+      // on without it, as it does without an image the model cannot see.
+      if (turnReasoning.refusedBy(err)) {
+        agentLog.warn("turn-reasoning-refused", { apiCallCount, status: err.statusCode });
+        continue;
       }
 
       consecutiveApiErrors++;
@@ -1531,6 +1549,7 @@ export async function runAgent(messages, callbacks = {}, { sessionId, signal, se
     iterationStart = messages.length;
 
     messages.push(reply);
+    if (!shouldStripReasoning) turnReasoning.keep(reply, reasoning);
     onStreamEnd?.();
 
     // The images this turn's calls returned, shown after the last call is
@@ -1722,7 +1741,7 @@ export async function runAgent(messages, callbacks = {}, { sessionId, signal, se
         let shown = resultStr;
         let swapId;
         if (swap && !SWAP_EXEMPT.has(name) && Buffer.byteLength(resultStr, "utf8") > swap.settings.resultMax
-            && swapActive(contextTokensOf(messages) + Math.ceil(resultStr.length / 4), swap.from)) {
+            && swapActive(contextTokensOf(messages) + turnReasoning.tokens() + Math.ceil(resultStr.length / 4), swap.from)) {
           try {
             const { turn, call } = turnAndCall(messages, messages.length);
             const r = readableOf(resultStr);

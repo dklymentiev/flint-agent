@@ -37,6 +37,15 @@ export function getChatUrl(provider) {
   return `${provider.baseUrl}/chat/completions`;
 }
 
+// The reasoning text of a message or a streamed delta, and the field it came
+// in: servers use one of two names, and the text goes back under the same one.
+function reasoningOf(part) {
+  for (const field of ["reasoning", "reasoning_content"]) {
+    if (part[field] && typeof part[field] === "string") return { field, text: part[field] };
+  }
+  return null;
+}
+
 // Parse streaming response — same as current client.js logic
 //
 // `onProgress({ kind, chars })` is called for what the model sends that is not
@@ -53,6 +62,7 @@ export async function parseStreamResponse(response, onToken, onProgress) {
   // Which model answered: with a fallback list (free mode) it may not be the
   // one asked for.
   let servedModel = null;
+  let reasoning = null;
 
   for await (const chunk of parseSSE(response.body)) {
     if (chunk.id && !generationId) generationId = chunk.id;
@@ -69,9 +79,13 @@ export async function parseStreamResponse(response, onToken, onProgress) {
 
     // One model's reasoning arrives under one of three names; Gemini through
     // OpenRouter withholds the text and still sends the block.
-    const reasoning = delta.reasoning || delta.reasoning_content;
-    if (reasoning || delta.reasoning_details) {
-      onProgress?.({ kind: "reasoning", chars: typeof reasoning === "string" ? reasoning.length : 0 });
+    const thought = reasoningOf(delta);
+    if (thought) {
+      if (reasoning) reasoning.text += thought.text;
+      else reasoning = thought;
+    }
+    if (thought || delta.reasoning_details) {
+      onProgress?.({ kind: "reasoning", chars: thought?.text.length || 0 });
     }
 
     if (delta.tool_calls) {
@@ -102,7 +116,7 @@ export async function parseStreamResponse(response, onToken, onProgress) {
   if (toolCalls.size > 0) {
     message.tool_calls = [...toolCalls.values()];
   }
-  return { message, usage, generationId, servedModel };
+  return { message, reasoning, usage, generationId, servedModel };
 }
 
 // Parse non-streaming response
@@ -113,13 +127,14 @@ export function parseResponse(data, onToken) {
   // `reasoning_details`), and kept whole it went into the history, back to
   // the provider on every later call, and past every budget, which count the
   // text and the tool calls: in one session it was two and a half times the
-  // size of the answers themselves. What a provider needs returned to carry
-  // on from a tool call travels on the call, and the calls are kept as sent.
+  // size of the answers themselves. The reasoning text is returned beside the
+  // message, never in it: the agent loop sends it back within the turn and
+  // counts it (agent/turn-reasoning.js).
   const raw = choice?.message || {};
   const message = { role: "assistant", content: raw.content || "" };
   if (raw.tool_calls?.length) message.tool_calls = raw.tool_calls;
   if (message.content) onToken?.(message.content);
-  return { message, usage: data.usage || null, generationId: data.id || null, servedModel: data.model || null };
+  return { message, reasoning: reasoningOf(raw), usage: data.usage || null, generationId: data.id || null, servedModel: data.model || null };
 }
 
 async function* parseSSE(body) {

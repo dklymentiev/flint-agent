@@ -9,6 +9,17 @@ headings to show what changed between your version and the newest one.
 
 ## [Unreleased]
 
+## [1.16.4] - 2026-12-24
+
+### Fixed
+- A reasoning model gets its own reasoning back between the steps of one turn.
+  Flint used to drop it, and gpt-oss-120b then often garbled the answer it
+  wrote after a tool call. It goes back in the field the provider sent it in,
+  so a provider that sends none gets the same requests as before, and it is
+  gone when the turn ends. The compression and swap budgets count it; over the
+  compression threshold only the last step's is kept. A provider that refuses
+  the field is asked again without it. `FLINT_TURN_REASONING=0` turns this off.
+
 ## [1.16.3] - 2026-10-31
 
 ### Fixed
